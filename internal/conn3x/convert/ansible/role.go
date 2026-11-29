@@ -120,6 +120,9 @@ type role struct {
 	maps      map[string][]map[string]string
 	mapFields map[string]map[string]*string
 	mapKeys   map[string][]string
+	// endClean are the text defaults a template prints last, with only
+	// line breaks after it, so a value can't end in one; see tmplPad.
+	endClean map[string]bool
 	// probes are the register names of probes converted to data sources,
 	// and probeBlocks those blocks, written after the circuit.
 	probes      map[string]*probe
@@ -577,6 +580,11 @@ func convertRoleDir(dir string, depsCalled bool, entry map[string]string, loopVa
 			v.SetAttributeRaw("condition", rawTokens(fmt.Sprintf(guard+`!strcontains(var.%s, ",")`, k)))
 			v.SetAttributeValue("error_message", cty.StringVal(k+" names one package, so it can't have a comma; Ansible would read one as a list."))
 		}
+		if r.endClean[k] {
+			v := b.Body().AppendNewBlock("validation", nil).Body()
+			v.SetAttributeRaw("condition", rawTokens(fmt.Sprintf(`!endswith(var.%s, "\n")`, k)))
+			v.SetAttributeValue("error_message", cty.StringVal(k+" can't end in a line break: a template prints it last, and Ansible adds the template's own line breaks back only as far as the file lacks them, which Conn3x doesn't."))
+		}
 		if r.handlerState[k] {
 			v := b.Body().AppendNewBlock("validation", nil).Body()
 			v.SetAttributeRaw("condition", rawTokens(fmt.Sprintf(`contains(["restarted", "reloaded"], var.%s)`, k)))
@@ -1018,7 +1026,7 @@ func mapList(n *yaml.Node) ([]map[string]string, bool) {
 		item := map[string]string{}
 		for _, kv := range pairs(e) {
 			v, _, why := plainValue(kv[1])
-			if why != "" || !identifier.MatchString(kv[0].Value) {
+			if why != "" || !identifier.MatchString(kv[0].Value) || yaml11NotText(kv[0]) {
 				return nil, false
 			}
 			item[kv[0].Value] = v
@@ -1026,6 +1034,36 @@ func mapList(n *yaml.Node) ([]map[string]string, bool) {
 		items = append(items, item)
 	}
 	return items, true
+}
+
+// yaml11NotText reports whether an unquoted key is one PyYAML, which
+// Ansible loads YAML with, resolves to a bool or null under YAML 1.1, as
+// on: becomes True. The converter reads YAML 1.2, where it stays text, so
+// item.on would read a field that, in Ansible, isn't there. y and n go
+// further than PyYAML's resolver, which leaves them text; refusing them
+// is the safe side.
+func yaml11NotText(k *yaml.Node) bool {
+	if k.Style != 0 {
+		return false
+	}
+	switch strings.ToLower(k.Value) {
+	case "y", "n", "yes", "no", "true", "false", "on", "off", "null", "~":
+		return true
+	}
+	return false
+}
+
+// mapFieldNumber is whether an item of the list of maps k has a number
+// for the field f, as YAML reads it.
+func (r *role) mapFieldNumber(k, f string) bool {
+	for _, it := range seq(r.defaultNodes[k]) {
+		for _, kv := range pairs(it) {
+			if _, number, _ := plainValue(kv[1]); kv[0].Value == f && number {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // mapVariable writes the variable for a list of maps a loop reads: an
