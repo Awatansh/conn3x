@@ -17,6 +17,7 @@ import (
 
 	"github.com/hashicorp/hcl/v2/hclwrite"
 	"github.com/zclconf/go-cty/cty"
+	"golang.org/x/text/unicode/norm"
 	"gopkg.in/yaml.v3"
 )
 
@@ -1324,6 +1325,22 @@ var (
 )
 
 // copy adds a file a task copies from the role to the circuit.
+// nfcFile reports whether the local file p, which a step will read with
+// file(), is Unicode NFC; file() returns a cty string, which OpenTofu
+// composes, where Ansible copies the bytes as they are.
+func (in *input) nfcFile(key, p string) bool {
+	b, err := os.ReadFile(filepath.Join(in.dir, p))
+	if err != nil {
+		in.fail(fmt.Sprintf("%s can't be read: %s", p, err))
+		return false
+	}
+	if !norm.NFC.IsNormal(b) {
+		in.fail(key + " " + p + " " + notNFC)
+		return false
+	}
+	return true
+}
+
 func (in *input) copy(p string) {
 	b, err := os.ReadFile(filepath.Join(in.dir, p))
 	if err != nil {
@@ -1389,6 +1406,8 @@ func readme(base, name string, review int, order []string, defaults map[string]*
 		}
 		fmt.Fprintf(&b, "| `%s` | `%s` |\n", k, strings.ReplaceAll(v, "|", `\|`))
 	}
+	// The converter refuses the role's own text that isn't NFC; a caller's can't be caught (#1550).
+	b.WriteString("\nOpenTofu stores every string in Unicode NFC, so a value you pass with `e` followed by U+0301 reaches the host as `é`, U+00E9, where Ansible writes it as given.\n")
 	return []byte(b.String())
 }
 
