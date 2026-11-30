@@ -15,6 +15,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"sync/atomic"
 	"time"
 
 	sshconfig "github.com/kevinburke/ssh_config"
@@ -101,6 +102,16 @@ func connectionBlock() *configschema.NestedBlock {
 					Type:        cty.String,
 					Optional:    true,
 					Description: "File holding the sudo password, when sudo needs one. The password itself never goes into configuration or state.",
+				},
+				"retry_attempts": {
+					Type:        cty.Number,
+					Optional:    true,
+					Description: "Set by the circuit from the step's retry block: how many times an apply tries the step before it fails. Plans never retry. Defaults to 1.",
+				},
+				"retry_delay": {
+					Type:        cty.String,
+					Optional:    true,
+					Description: "Set by the circuit from the step's retry block: how long to wait after a failed try before the next. Defaults to \"5s\".",
 				},
 			},
 		},
@@ -424,8 +435,23 @@ func dial(ctx context.Context, conn cty.Value, upload bool) (*hostConn, error) {
 
 // pooled returns the pooled connection for conn, dialing it if need be.
 // A dial waits for the host as long as conn's timeout says, or maxWait
-// when that is shorter and not zero.
+// when that is shorter and not zero. A failure is noted in ctx for
+// applyRetrying, which doesn't retry a step that couldn't connect.
 func pooled(ctx context.Context, conn cty.Value, maxWait time.Duration) (*hostConn, error) {
+	h, err := dialPooled(ctx, conn, maxWait)
+	if err != nil {
+		if failed, ok := ctx.Value(connectFailedKey{}).(*atomic.Bool); ok {
+			failed.Store(true)
+		}
+	}
+	return h, err
+}
+
+// connectFailedKey holds, in an apply's context, an *atomic.Bool that
+// pooled sets when it can't connect or log in.
+type connectFailedKey struct{}
+
+func dialPooled(ctx context.Context, conn cty.Value, maxWait time.Duration) (*hostConn, error) {
 	if onController(conn) {
 		return controller(), nil
 	}
@@ -771,7 +797,39 @@ func validateSSH(cfg cty.Value) tfdiags.Diagnostics {
 				cty.GetAttrPath("ssh").GetAttr("timeout")))
 		}
 	}
+	if _, _, err := stepRetry(conn); err != nil {
+		diags = diags.Append(tfdiags.AttributeValue(tfdiags.Error, "Invalid retry", err.Error(), cty.GetAttrPath("ssh")))
+	}
 	return diags
+}
+
+// defaultRetryDelay is Ansible's delay default, so a converted retries
+// without delay waits as long as it did.
+const defaultRetryDelay = 5 * time.Second
+
+// stepRetry is how many tries an apply gives a step, and the wait between
+// them, from its ssh block's retry_attempts and retry_delay. A value not
+// known yet counts as unset.
+func stepRetry(conn cty.Value) (int, time.Duration, error) {
+	attempts, delay := 1, defaultRetryDelay
+	if conn.IsNull() || !conn.IsKnown() || !conn.Type().IsObjectType() {
+		return attempts, delay, nil
+	}
+	if v := optional(conn, "retry_attempts"); known(v) && v.Type() == cty.Number {
+		n, acc := v.AsBigFloat().Int64()
+		if acc != big.Exact || n < 1 {
+			return attempts, delay, fmt.Errorf("retry attempts must be a whole number of at least 1, not %s", v.AsBigFloat().Text('g', -1))
+		}
+		attempts = int(n)
+	}
+	if v := optional(conn, "retry_delay"); known(v) && v.Type() == cty.String {
+		d, err := time.ParseDuration(v.AsString())
+		if err != nil || d < 0 {
+			return attempts, delay, fmt.Errorf("retry delay must be a duration such as \"10s\", not %q", v.AsString())
+		}
+		delay = d
+	}
+	return attempts, delay, nil
 }
 
 // planID is a host resource's id: the host, its port when that isn't 22, then
