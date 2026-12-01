@@ -315,12 +315,14 @@ func upgradeGated(rt resourceType, req providers.UpgradeResourceStateRequest) pr
 }
 
 // applyLog is what one apply did: the revisions it gave steps that changed
-// their host, and the revisions of steps it skipped. A Provider lives for
+// their host, the revisions of steps it skipped, and the actions it
+// destroyed. A Provider lives for
 // one walk of the graph, so this is one apply's.
 type applyLog struct {
 	mu      sync.Mutex
 	changed map[string]bool
 	skipped map[string]bool
+	removed map[string]bool // actions destroyed, by actionKey
 }
 
 func (l *applyLog) skip(rev cty.Value) {
@@ -352,25 +354,48 @@ func (p *Provider) minted(planned, state cty.Value) {
 	p.ran.changed[rev.AsString()] = true
 }
 
-// onlySkipped reports whether a handler being created, or replaced, in
-// this apply watches nothing that changed its host in it, and at least one
-// step that only_if skipped in it. The plan replaced the handler because
-// that step's revision wasn't known yet; it turned out the step didn't run,
-// so the handler mustn't act. Any other create acts, as it always has:
-// this only holds back an action a skip alone caused.
-func (p *Provider) onlySkipped(req providers.ApplyResourceChangeRequest) bool {
-	if !req.PriorState.IsNull() || req.PlannedState.IsNull() || !req.PlannedState.Type().HasAttribute("triggers") {
+// holdBack reports whether an action being created, replaced, or for a
+// circuit's handler updated, in this apply mustn't act.
+//
+// A handler's update acts only when its triggers fired: compared with what
+// it last ran for, a step it watches has a new revision, an instance was
+// added, or one left whose removal deleted something. The first update
+// after upgrading from whole step objects to revisions doesn't act.
+//
+// One that watches a step only_if skipped, and nothing that changed, is
+// held back: the plan fired it because that step's revision wasn't known
+// yet, and it turned out the step didn't run.
+//
+// A circuit's handler that's new is held back too unless a step it watches
+// changed in this apply, so adding a handler, or a notify to one, runs
+// nothing until a notifier changes, as in Ansible (#1579). A new notifier
+// changes the host as it's created, so on a circuit's first apply the
+// handler runs. A create can't see the plan: OpenTofu plans again at apply
+// with every trigger known, so the apply's own record of what changed
+// decides it. The one create of an existing handler is a replace, which
+// a run that failed on its first apply (leaving it tainted), conn3x taint
+// or -replace asks for: its destroy, earlier in this apply, names it, and
+// it acts once.
+func (p *Provider) holdBack(req providers.ApplyResourceChangeRequest) bool {
+	if req.PlannedState.IsNull() || !req.PlannedState.Type().HasAttribute("triggers") {
 		return false
 	}
+	name := handlerName(req.Config)
+	update := !req.PriorState.IsNull()
+	if update && name == "" {
+		return false // the action records the new settings and runs nothing
+	}
 	triggers := req.PlannedState.GetAttr("triggers")
-	if !triggers.IsWhollyKnown() {
+	if update {
+		was := req.PriorState.GetAttr("triggers")
+		if !triggers.IsWhollyKnown() || !triggersFire(was, triggers) || upgradedTriggers(was, triggers) {
+			return true
+		}
+	} else if !triggers.IsWhollyKnown() {
 		return false
 	}
 	p.ran.mu.Lock()
 	defer p.ran.mu.Unlock()
-	if len(p.ran.skipped) == 0 {
-		return false
-	}
 	skipped := false
 	changed := false
 	_ = cty.Walk(triggers, func(_ cty.Path, v cty.Value) (bool, error) {
@@ -381,5 +406,63 @@ func (p *Provider) onlySkipped(req providers.ApplyResourceChangeRequest) bool {
 		skipped = skipped || p.ran.skipped[v.AsString()]
 		return true, nil
 	})
-	return skipped && !changed
+	switch {
+	case changed:
+		return false
+	case skipped:
+		return true
+	case update:
+		return false
+	}
+	return name != "" && !p.ran.removed[actionKey(req.TypeName, req.PlannedState, name)]
+}
+
+// handlerName is the handler an action's config says it lowered to, or ""
+// for an action that isn't a circuit's handler.
+func handlerName(cfg cty.Value) string {
+	if cfg == cty.NilVal || cfg.IsNull() || !cfg.IsKnown() || !cfg.Type().IsObjectType() || !cfg.Type().HasAttribute("handler") {
+		return ""
+	}
+	h := cfg.GetAttr("handler")
+	if !h.IsKnown() || h.IsNull() || h.Type() != cty.String {
+		return ""
+	}
+	return h.AsString()
+}
+
+// handlerPrivate is the private data an action's plan carries: its
+// handler's name. A replace's destroy gets the plan's private data but no
+// config, so this is how it names the handler it destroys; a removal's
+// plan has no config, so it names none.
+func handlerPrivate(cfg cty.Value) []byte {
+	if name := handlerName(cfg); name != "" {
+		return []byte(name)
+	}
+	return nil
+}
+
+// actionKey names a handler on a host, so a replace matches only its own
+// destroy. Two handlers share a key only if they have the same circuit and
+// name on the same host, in different modules.
+func actionKey(typeName string, v cty.Value, name string) string {
+	key := typeName + " " + name
+	if conn := priorSSH(v); !conn.IsNull() {
+		key += " " + hostPort(conn)
+	}
+	return key
+}
+
+// remove records a handler destroyed in this apply, as a replace does
+// before it creates the new one. name is from the plan's private data:
+// empty for a handler being removed, which nothing then matches.
+func (l *applyLog) remove(typeName string, prior cty.Value, name string) {
+	if prior.IsNull() || !prior.IsKnown() || name == "" {
+		return
+	}
+	l.mu.Lock()
+	defer l.mu.Unlock()
+	if l.removed == nil {
+		l.removed = map[string]bool{}
+	}
+	l.removed[actionKey(typeName, prior, name)] = true
 }

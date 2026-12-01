@@ -31,7 +31,7 @@ type Provider struct {
 	closed  atomic.Bool
 
 	// ran holds what this apply did, for a handler to tell whether a step
-	// it watches ran; see onlySkipped.
+	// it watches ran; see holdBack.
 	ran applyLog
 }
 
@@ -536,10 +536,21 @@ func (p *Provider) applyStep(ctx context.Context, rt resourceType, req providers
 	}
 	defer logStep("apply", req.TypeName, named, start, locked)
 	var resp providers.ApplyResourceChangeResponse
-	if (req.TypeName == "conn3x_service_action" || req.TypeName == "conn3x_command_action") && p.onlySkipped(req) {
-		resp.NewState = req.PlannedState // see onlySkipped: nothing it watches ran
+	action := req.TypeName == "conn3x_service_action" || req.TypeName == "conn3x_command_action"
+	if action && req.PlannedState.IsNull() {
+		p.ran.remove(req.TypeName, req.PriorState, string(req.PlannedPrivate))
+	}
+	if action && p.holdBack(req) {
+		resp.NewState = req.PlannedState // see holdBack: nothing it watches ran
 	} else {
 		resp = p.applyRetrying(ctx, rt, req, named)
+	}
+	if action && resp.Diagnostics.HasErrors() && !req.PriorState.IsNull() && !req.PlannedState.IsNull() {
+		// A handler's update that failed keeps the triggers it last ran
+		// for, so the next plan fires it again. OpenTofu saves what an
+		// apply returns even with an error, and taints only a create.
+		resp.NewState = req.PriorState
+		return resp
 	}
 	resp.NewState = applyRevision(req.PlannedState, resp.NewState)
 	p.minted(req.PlannedState, resp.NewState)
