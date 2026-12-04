@@ -1,0 +1,10 @@
+- hosts: box
+  become: true
+  vars:
+    report_owner: finance
+  tasks:
+    - name: Tag the report
+      xattr:
+        path: /srv/report.csv
+        key: owner
+        value: "{{"{{"}} report_owner {{"}}"}}"
